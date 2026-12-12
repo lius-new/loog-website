@@ -7,7 +7,7 @@
 //
 // 数据只在构建时变化。扩展仓库发布新版本后,需要重新构建网站才会更新(见 docs/development.md)。
 
-import { createPublicKey, verify } from 'node:crypto';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import { marked } from 'marked';
 import sanitizeHtml from 'sanitize-html';
 import { EXTENSIONS } from './site';
@@ -104,9 +104,17 @@ interface RawExtension {
   highlight?: { name: string; fileTypes?: string[] }[];
   language_service?: { name: string; languages?: string[] };
   icon?: { format: 'svg' | 'png'; data: string };
+  /** README 和更新日志不在索引里,在这个引用指向的 details 文件中;下载后要核对大小和 SHA-256 */
+  details?: { url: string; sha256: string; size: number };
+  versions: RawVersion[];
+}
+
+/** details 文件里网站用到的部分 */
+interface RawDetails {
+  schema: number;
+  id: string;
   readme?: string;
   changelog?: string;
-  versions: RawVersion[];
 }
 
 interface RawIndex {
@@ -177,7 +185,20 @@ function iconUrl(icon: RawExtension['icon']): string | null {
 const SUFFIX = / (Language Server|Language|Themes|Runtime)$/;
 const kindOf = (id: string): Kind | null => id.split('.')[1] || null;
 
-function toExtension(raw: RawExtension, kind: Kind): Extension {
+/** 取扩展的 details 文件(README、更新日志)。大小或哈希和已验证签名的索引不一致时让构建失败。 */
+async function loadDetails(raw: RawExtension): Promise<RawDetails> {
+  if (!raw.details) throw new Error(`The index names no details file for ${raw.id}`);
+  const bytes = await download(raw.details.url);
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  if (bytes.length !== raw.details.size || hash !== raw.details.sha256) {
+    throw new Error(`The details of ${raw.id} do not match the signed index. Refusing to build the extensions pages.`);
+  }
+  const details = JSON.parse(Buffer.from(bytes).toString('utf8')) as RawDetails;
+  if (details.schema !== 1 || details.id !== raw.id) throw new Error(`The details file is not for ${raw.id}`);
+  return details;
+}
+
+function toExtension(raw: RawExtension, kind: Kind, details: RawDetails): Extension {
   const v = raw.versions[0]; // 索引里版本按新到旧排列
   return {
     id: raw.id,
@@ -199,8 +220,8 @@ function toExtension(raw: RawExtension, kind: Kind): Extension {
     platforms: v.artifacts.map((a) => ({ platform: a.platform, size: a.size })),
     revision: v.source?.revision ?? null,
     icon: iconUrl(raw.icon),
-    readmeHtml: renderMarkdown(raw.readme),
-    changelogHtml: renderMarkdown(raw.changelog),
+    readmeHtml: renderMarkdown(details.readme),
+    changelogHtml: renderMarkdown(details.changelog),
   };
 }
 
@@ -224,11 +245,14 @@ export function getExtensions(): Promise<Extension[]> {
       console.warn(`[extensions] The index expired on ${index.expires}; its content is still used.`);
     }
     // 索引里还有改名前遗留的 loom.* 重复条目,不展示
+    if (index.schema !== 2) throw new Error(`Unsupported extension index schema: ${index.schema}`);
+    const shown = index.extensions.filter((raw) => raw.id.startsWith('loog.') && raw.versions?.length && kindOf(raw.id));
+    // 每个扩展一个 details 文件;分批下载,不一次打开上百个连接
     const list: Extension[] = [];
-    for (const raw of index.extensions) {
-      if (!raw.id.startsWith('loog.') || !raw.versions?.length) continue;
-      const kind = kindOf(raw.id);
-      if (kind) list.push(toExtension(raw, kind));
+    for (let at = 0; at < shown.length; at += 12) {
+      const batch = shown.slice(at, at + 12);
+      const details = await Promise.all(batch.map(loadDetails));
+      batch.forEach((raw, i) => list.push(toExtension(raw, kindOf(raw.id) as Kind, details[i])));
     }
     list.sort((a, b) => rankOf(a.kind) - rankOf(b.kind) || a.kind.localeCompare(b.kind) || a.short.localeCompare(b.short));
     const custom = [...new Set(list.map((e) => e.kind))].filter((k) => !KINDS.some((known) => known.kind === k));
